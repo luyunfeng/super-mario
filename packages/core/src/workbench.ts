@@ -3721,6 +3721,11 @@ export async function createWorkbench(config: AppConfig) {
     let entries: KnowledgeEntry[] = [];
     if (contributions.list('knowledge_backends').length) entries = await knowledge().list();
     const agentState = agent.status();
+    const pluginList = plugins.list();
+    const projectList = projects.list();
+    const inboxList = inbox.list();
+    const inboxConvList = inboxAssistant.list();
+    const approvalList = approvals.list();
     const computers = machines?.list() ?? store.list<import('../../protocol/src/index.ts').MachineInfo>('machines');
     const channel = channelStatus();
     const registeredBots = botsStatus() as unknown as Array<{ name: string; enabled: boolean; connected: boolean; reason?: string }>;
@@ -3729,7 +3734,7 @@ export async function createWorkbench(config: AppConfig) {
     if (!agentState.available) problems.push({ area: 'agent', message: '主 Agent 尚未就绪', fix: '打开模型配置，核对接入方式与凭证。' });
     if (!computers.length) problems.push({ area: 'agent', message: '还没有连接电脑', fix: '在 Agent 中查看电脑接入说明。' });
     for (const computer of computers.filter(item => !item.online)) problems.push({ area: 'agent', message: `电脑“${computer.name}”已离线`, fix: '请检查该电脑上的工作台代理是否在运行。' });
-    for (const plugin of plugins.list().filter(item => item.status === 'failed')) problems.push({ area: plugin.id === 'feishu' ? 'channel' : 'agent', message: `插件“${plugin.name}”不可用`, fix: '在 Agent 高级设置中查看诊断信息。' });
+    for (const plugin of pluginList.filter(item => item.status === 'failed')) problems.push({ area: plugin.id === 'feishu' ? 'channel' : 'agent', message: `插件“${plugin.name}”不可用`, fix: '在 Agent 高级设置中查看诊断信息。' });
     if (supervisorAgent.settings().canResume) problems.push({ area: 'agent', message: '自动跟进已暂停', fix: '核对模型配置后，在自动跟进卡片中恢复。' });
     let mainAssistant: Snapshot['mainAssistant'];
     try { mainAssistant = await currentMainAssistant(); }
@@ -3737,10 +3742,22 @@ export async function createWorkbench(config: AppConfig) {
     const publicReason = (reason: string) => reason.replace(/WebSocket|Herdr|SSH|hook/gi, '连接服务').replace(/\bID\b/g, '标识');
     if (!connected) problems.push({ area: 'channel', message: `飞书尚未连接${channel.reason ? `：${publicReason(channel.reason)}` : ''}`, fix: '进入渠道，按向导连接机器人；暂时不用也可以先跳过。' });
     for(const bot of registeredBots.filter(bot => bot.enabled && !bot.connected)) problems.push({ area: 'channel', message: `机器人“${bot.name}”未连接${bot.reason ? `：${publicReason(bot.reason)}` : ''}`, fix: '在渠道高级设置中核对应用权限与连接状态。' });
-    return { ...(plugins.list().some(p => p.id === 'start-page' && p.status === 'active') && { startPage: readStartPage(store) }),
-      workspaceTimezone: briefing.settings().timezone, ...(mainAssistant && { mainAssistant }), attentionCount: attention().length, problems,
-      setup: { agent: agentState.available && computers.some(item => item.online), project: projects.list().some(item => !item.archivedAt), memory: entries.length > 0, channel: connected ? 'done' : store.get<{ skipped: boolean }>('settings', 'setup.channel-skipped')?.skipped ? 'skipped' : 'todo' },
-      agentTurns: store.list<Message>('messages').filter(message => message.role === 'user').map(({ id, todoId, conversationId, role, status, createdAt }) => ({ id, todoId, conversationId, role, status, createdAt })), background: background.summary(), webExtensions: contributions.list('web_extensions'), projects: projects.list(), version: '0.1.0', mode: config.demo ? 'demo' : 'live', agent: agent.status(), modelRevision, plugins: plugins.list(), executors: executorInfo(), machines: machines?.list() ?? store.list('machines'), inbox: inbox.list(), inboxHandling:inboxHandling.states(), inboxConversations:inboxAssistant.list(), inboxAssistant:inboxAssistant.status(), approvals: approvals.list(), signals: supervision.signals(), todos: todos(), knowledge: entries, messages: store.messagesByConversation ? store.messagesByConversation<Message>('main') : store.list<Message>('messages').filter(message => message.conversationId === 'main'), runs: store.list<Run>('runs').sort((a, b) => b.createdAt.localeCompare(a.createdAt)) };
+    const attentionList = collectAttention({ reviews: runReview.pendingForOwnerList(), inboxConversations: inboxConvList, plans: plans.list(), approvals: approvalList, interactions: pendingUserCards(), inbox: inboxList, mailboxes: mailboxes.list(), projects: projectList, bots: registeredBots as unknown as import('../../protocol/src/index.ts').FeishuBot[], channels: contributions.list('channels').map(entry => entry.value) });
+    const userTurns = store.activeUserMessages
+      ? store.activeUserMessages<Message>(50)
+      : store.list<Message>('messages').filter(message => message.role === 'user');
+    const mainPage = store.messagesPageByConversation
+      ? store.messagesPageByConversation<Message>('main', { limit: 30 })
+      : (() => {
+          const all = store.messagesByConversation ? store.messagesByConversation<Message>('main') : store.list<Message>('messages').filter(message => message.conversationId === 'main');
+          const hasMore = all.length > 30;
+          const sliced = hasMore ? all.slice(-30) : all;
+          return { messages: sliced, hasMore, nextBefore: hasMore && sliced.length ? sliced[0]!.id : null };
+        })();
+    return { ...(pluginList.some(p => p.id === 'start-page' && p.status === 'active') && { startPage: readStartPage(store) }),
+      workspaceTimezone: briefing.settings().timezone, ...(mainAssistant && { mainAssistant }), attentionCount: attentionList.length, problems,
+      setup: { agent: agentState.available && computers.some(item => item.online), project: projectList.some(item => !item.archivedAt), memory: entries.length > 0, channel: connected ? 'done' : store.get<{ skipped: boolean }>('settings', 'setup.channel-skipped')?.skipped ? 'skipped' : 'todo' },
+      agentTurns: userTurns.map(({ id, todoId, conversationId, role, status, createdAt }) => ({ id, todoId, conversationId, role, status, createdAt })), background: background.summary(), webExtensions: contributions.list('web_extensions'), projects: projectList, version: '0.1.0', mode: config.demo ? 'demo' : 'live', agent: agentState, modelRevision, plugins: pluginList, executors: executorInfo(), machines: computers, inbox: inboxList, inboxHandling:inboxHandling.states(), inboxConversations:inboxConvList, inboxAssistant:inboxAssistant.status(), approvals: approvalList, signals: supervision.signals(), todos: todos(), knowledge: entries, messages: mainPage.messages, messagesHasMore: mainPage.hasMore, messagesNextBefore: mainPage.nextBefore, runs: store.list<Run>('runs').sort((a, b) => b.createdAt.localeCompare(a.createdAt)) };
   }
   async function createProject(input: Record<string, unknown>) {
     const prepared = await projectFolders.prepare(input);

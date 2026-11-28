@@ -19,6 +19,10 @@ export interface Store {
   messagesAfterPosition?<T>(after: number, limit: number): Array<{ position: number; id: string; value: T }>;
   /** Indexed lookup of messages in one conversation without scanning every conversation. */
   messagesByConversation?<T>(conversationId: string): T[];
+  /** Cursor-paginated lookup of messages in one conversation (chronological order). */
+  messagesPageByConversation?<T>(conversationId: string, options?: { limit?: number; beforeId?: string; aroundId?: string }): { messages: T[]; hasMore: boolean; nextBefore: string | null };
+  /** Indexed lookup of pending + most recent user messages without scanning the full messages table. */
+  activeUserMessages?<T>(recentLimit?: number): T[];
   entries?<T>(collection: string): Array<{ id: string; value: T }>;
   get<T>(collection: string, id: string): T | undefined;
   list<T>(collection: string): T[];

@@ -90,6 +90,10 @@ export function createChatPage({ api, store, scope, router }) {
   }
   const setup = h('div', { id: 'onboarding' });
   const runStrip = h('div', { id: 'run-strip', hidden: true });
+  let prepending = false;
+  let aroundAttempted = '';
+  const olderBtn = Button({ label: '加载更早消息', size: 'sm', kind: 'ghost', onClick: () => { void loadOlder(); } });
+  const olderBar = h('div', { class: 'chat__older', hidden: true }, olderBtn);
   const messages = h('div', { class: 'msgs', id: 'messages', 'aria-live': 'polite' });
   const queue = createMessageQueue(api,store,messages,id=>router.href('chat')+'?at='+encodeURIComponent(id),item=>queuedEdit.action(store.view.snapshot?.messages?.find(m=>m.id===item.id) || item,true));
   const hero = h('div', { class: 'hero', hidden: true },
@@ -103,7 +107,27 @@ export function createChatPage({ api, store, scope, router }) {
         h('div', { class: 'page__title' }, h('h1', null, '对话'), h('p', { class: 'page__sub' }, hintCopy('nav.chat').tag)),
         h('div', { class: 'page__actions' }, threads.entry, threads.switcher, conversationStatusButton({ api, store, scope, target: 'main', project: scope.get }), messageSearch.button, favorites.button, transcript.button, sharing.button, officeDocumentsButton({ api, store }), code.toggle, Hint('nav.chat'))),
       banner, decisionNotice, messageNotice, attention.el, setup, runStrip));
-  const scroller = h('div', { class: 'chat__scroll', id: 'chat-scroll' }, h('div', { class: 'chat__inner' }, messages, hero));
+  const scroller = h('div', { class: 'chat__scroll', id: 'chat-scroll' }, h('div', { class: 'chat__inner' }, olderBar, messages, hero));
+  async function loadOlder() {
+    if (prepending || !store.view.mainMessagesHasMore || store.view.loadingOlderMessages || !store.loadOlderMessages) return;
+    prepending = true;
+    const prevHeight = scroller.scrollHeight;
+    const prevTop = scroller.scrollTop;
+    try {
+      const loaded = await store.loadOlderMessages();
+      if (loaded) {
+        const delta = scroller.scrollHeight - prevHeight;
+        if (delta > 0) scroller.scrollTop = prevTop + delta;
+      }
+    } finally {
+      prepending = false;
+    }
+  }
+  scroller.addEventListener('scroll', () => {
+    if (scroller.scrollTop < 120 && store.view.mainMessagesHasMore && !store.view.loadingOlderMessages && !prepending) {
+      void loadOlder();
+    }
+  }, { passive: true });
 
   // —— 输入框 ——
   const input = h('textarea', { class: 'composer__input', id: 'message-text', rows: 1, placeholder: '说出目标，Enter 发送，Shift + Enter 换行', 'aria-label': '给 Agent 的消息', maxLength: 20000 });
@@ -212,6 +236,11 @@ export function createChatPage({ api, store, scope, router }) {
     const favorite = Boolean(query.get('favorite'));
     const available = favorite ? messageFavoritesActive(store) : conversationSearchActive(snapshot);
     const row = id && available ? messages.querySelector(`[data-id="${CSS.escape(id)}"]`) : null;
+    if (id && available && !row && store.view.mainMessagesHasMore && store.loadMessagesAround && aroundAttempted !== id) {
+      aroundAttempted = id;
+      void store.loadMessagesAround(id).then(() => revealMessage());
+      return;
+    }
     const reason = !id ? '' : row ? '已定位到原消息。' : available ? '当前主对话中找不到这条消息。'
       : `「${favorite ? '消息收藏' : '对话历史搜索'}」插件当前不可用，无法定位原消息。`;
     if (messageStatus.textContent !== reason) messageStatus.textContent = reason;
@@ -303,7 +332,7 @@ export function createChatPage({ api, store, scope, router }) {
       if (pending.get(key) === submission) pending.delete(key);
       send.disabled = !draftKey || pending.has(draftKey) || !store.view.snapshot?.agent.available;
     }
-    store.refresh();
+    if (store.view.connection !== 'online') void (store.refreshMainMessages ? store.refreshMainMessages() : store.refresh());
   });
 
   for (const text of EXAMPLES) {
@@ -456,7 +485,10 @@ export function createChatPage({ api, store, scope, router }) {
       renderBanner(state); renderSetup(state); renderRuns(state);
       recent.update(state);
       const list = state.messages ?? [];
-      const follow = !router.current.query.has('at') && !router.current.query.has('favorite') && nearBottom();
+      olderBar.hidden = !store.view.mainMessagesHasMore;
+      olderBtn.disabled = Boolean(store.view.loadingOlderMessages);
+      olderBtn.textContent = store.view.loadingOlderMessages ? '正在加载更早消息…' : '加载更早消息';
+      const follow = !prepending && !router.current.query.has('at') && !router.current.query.has('favorite') && nearBottom();
       paintMessages(list);
       hero.hidden = list.length > 0 || !setup.hidden;
       if (list.length !== lastCount) { lastCount = list.length; if (follow) scrollToEnd(true); }

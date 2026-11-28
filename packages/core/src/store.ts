@@ -14,6 +14,8 @@ export function createStore(dbPath: string): Store {
   )`);
   db.exec("CREATE INDEX IF NOT EXISTS documents_numeric_cursor ON documents(collection, CAST(id AS INTEGER))");
   db.exec("CREATE INDEX IF NOT EXISTS documents_message_conversation ON documents(json_extract(value, '$.conversationId')) WHERE collection = 'messages'");
+  db.exec("CREATE INDEX IF NOT EXISTS documents_message_user_pending ON documents(id) WHERE collection = 'messages' AND json_extract(value, '$.role') = 'user' AND json_extract(value, '$.status') = 'pending'");
+  db.exec("CREATE INDEX IF NOT EXISTS documents_message_user_role ON documents(json_extract(value, '$.role')) WHERE collection = 'messages' AND json_extract(value, '$.role') = 'user'");
   // Public live excerpts start at a durable boundary. SQLite may renumber implicit
   // rowids during VACUUM or reuse them after deletes, so keep explicit message positions.
   const hasPositions = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_positions'");
@@ -45,6 +47,12 @@ export function createStore(dbPath: string): Store {
   // Stable insertion order keeps conversations chronological; editing a row does not move it.
   const list = db.prepare('SELECT value FROM documents WHERE collection = ? ORDER BY rowid');
   const byConversation = db.prepare("SELECT value FROM documents WHERE collection = 'messages' AND json_extract(value, '$.conversationId') = ? ORDER BY rowid");
+  const messageRowid = db.prepare("SELECT rowid, json_extract(value, '$.conversationId') AS conv FROM documents WHERE collection = 'messages' AND id = ?");
+  const pageLatest = db.prepare("SELECT id, value FROM documents WHERE collection = 'messages' AND json_extract(value, '$.conversationId') = ? ORDER BY rowid DESC LIMIT ?");
+  const pageBefore = db.prepare("SELECT id, value FROM documents WHERE collection = 'messages' AND json_extract(value, '$.conversationId') = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?");
+  const pageFromRowid = db.prepare("SELECT id, value FROM documents WHERE collection = 'messages' AND json_extract(value, '$.conversationId') = ? AND rowid >= ? ORDER BY rowid ASC LIMIT ?");
+  const pendingUsers = db.prepare("SELECT id, value FROM documents WHERE collection = 'messages' AND json_extract(value, '$.role') = 'user' AND json_extract(value, '$.status') = 'pending' ORDER BY rowid");
+  const recentUsers = db.prepare("SELECT id, value FROM documents WHERE collection = 'messages' AND json_extract(value, '$.role') = 'user' ORDER BY rowid DESC LIMIT ?");
   const entries = db.prepare('SELECT id, value FROM documents WHERE collection = ? ORDER BY rowid');
   const put = db.prepare('INSERT INTO documents VALUES (?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET value = excluded.value');
   const remove = db.prepare('DELETE FROM documents WHERE collection = ? AND id = ?');
@@ -70,6 +78,55 @@ export function createStore(dbPath: string): Store {
     },
     messagesByConversation<T>(conversationId: string): T[] {
       return byConversation.all(conversationId).map(row => JSON.parse(String(row.value)) as T);
+    },
+    messagesPageByConversation<T>(conversationId: string, options?: { limit?: number; beforeId?: string; aroundId?: string }): { messages: T[]; hasMore: boolean; nextBefore: string | null } {
+      const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 30)));
+      if (options?.aroundId) {
+        const target = messageRowid.get(options.aroundId) as { rowid?: number; conv?: string } | undefined;
+        if (target && typeof target.rowid === 'number' && target.conv === conversationId) {
+          const beforeCount = Math.max(5, Math.floor(limit / 2));
+          const beforeRows = pageBefore.all(conversationId, target.rowid, beforeCount + 1) as Array<{ id: string; value: string }>;
+          const hasMore = beforeRows.length > beforeCount;
+          const older = (hasMore ? beforeRows.slice(0, beforeCount) : beforeRows).reverse();
+          const fromRows = pageFromRowid.all(conversationId, target.rowid, 300) as Array<{ id: string; value: string }>;
+          const combined = [...older, ...fromRows];
+          return {
+            messages: combined.map(row => JSON.parse(String(row.value)) as T),
+            hasMore,
+            nextBefore: hasMore && combined.length ? String(combined[0]!.id) : null,
+          };
+        }
+      }
+      let rows: Array<{ id: string; value: string }>;
+      if (options?.beforeId) {
+        const cursor = messageRowid.get(options.beforeId) as { rowid?: number; conv?: string } | undefined;
+        if (!cursor || typeof cursor.rowid !== 'number' || cursor.conv !== conversationId) {
+          return { messages: [], hasMore: false, nextBefore: null };
+        }
+        rows = pageBefore.all(conversationId, cursor.rowid, limit + 1) as Array<{ id: string; value: string }>;
+      } else {
+        rows = pageLatest.all(conversationId, limit + 1) as Array<{ id: string; value: string }>;
+      }
+      const hasMore = rows.length > limit;
+      const sliced = (hasMore ? rows.slice(0, limit) : rows).reverse();
+      return {
+        messages: sliced.map(row => JSON.parse(String(row.value)) as T),
+        hasMore,
+        nextBefore: hasMore && sliced.length ? String(sliced[0]!.id) : null,
+      };
+    },
+    activeUserMessages<T>(recentLimit = 50): T[] {
+      const limit = Math.max(1, Math.min(200, Math.floor(recentLimit)));
+      const byId = new Map<string, T>();
+      for (const row of pendingUsers.all() as Array<{ id: string; value: string }>) {
+        byId.set(String(row.id), JSON.parse(String(row.value)) as T);
+      }
+      const recent = (recentUsers.all(limit) as Array<{ id: string; value: string }>).reverse();
+      for (const row of recent) {
+        const id = String(row.id);
+        if (!byId.has(id)) byId.set(id, JSON.parse(String(row.value)) as T);
+      }
+      return [...byId.values()];
     },
     listAfter<T>(collection: string, id: number, limit = 1000): T[] { return after.all(collection, id, limit).map(row => JSON.parse(row.value as string) as T); },
     get<T>(collection: string, id: string): T | undefined {

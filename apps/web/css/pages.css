@@ -65,6 +65,8 @@ kbd { padding: 1px 6px; border: 1px solid var(--line-strong); border-radius: 4px
 .chat__inner--top > .page__head { margin-bottom: 0; align-items: center; }
 .chat__inner--top > .page__head .page__title { flex-direction: row; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .chat__inner--top > div:empty { display: none; }
+.chat__older { display: flex; justify-content: center; padding: 2px 0 4px; }
+.chat__older[hidden] { display: none; }
 
 .msgs { display: grid; gap: 16px; align-content: start; }
 .msg { display: flex; gap: 10px; max-width: 100%; }

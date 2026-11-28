@@ -1741,10 +1741,19 @@ export async function startServer(config: AppConfig, dependencies: FeishuGateway
           return json(res, 200, receipt);
         }
         if (path === '/api/v1/messages/main' && method === 'GET') {
-          const msgs = app.store.messagesByConversation
+          const rawLimit = Number(url.searchParams.get('limit') || '30');
+          const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 30;
+          const beforeId = url.searchParams.get('before')?.trim() || undefined;
+          const aroundId = url.searchParams.get('around')?.trim() || undefined;
+          if (app.store.messagesPageByConversation) {
+            return json(res, 200, app.store.messagesPageByConversation<Message>('main', { limit, beforeId, aroundId }));
+          }
+          const all = app.store.messagesByConversation
             ? app.store.messagesByConversation<Message>('main')
             : app.store.list<Message>('messages').filter(m => m.conversationId === 'main');
-          return json(res, 200, { messages: msgs });
+          const hasMore = all.length > limit;
+          const msgs = hasMore ? all.slice(-limit) : all;
+          return json(res, 200, { messages: msgs, hasMore, nextBefore: hasMore && msgs.length ? msgs[0]!.id : null });
         }
         if (path === '/api/v1/messages' && method === 'POST') {
           const input = await chatMessageBody(req);
@@ -2188,6 +2197,22 @@ export async function startServer(config: AppConfig, dependencies: FeishuGateway
         const off = app.events.subscribe(event => {
           if (ws.readyState !== WebSocket.OPEN) return;
           if (ws.bufferedAmount > 1024 * 1024) { ws.close(1013, '请重新连接刷新状态'); return; }
+          // Push single main-conversation message updates directly over WS so #chat streams
+          // in-place without refetching /api/v1/state or /api/v1/messages/main.
+          if (event.type === 'messages.changed' && event.data && typeof event.data === 'object' && !Array.isArray(event.data)) {
+            const data = event.data as Record<string, unknown>;
+            if (data.conversationId === 'main' && typeof data.messageId === 'string') {
+              const msg = app.store.get<Message>('messages', data.messageId);
+              if (msg && msg.conversationId === 'main') {
+                ws.send(JSON.stringify({ ...event, data: { ...data, message: msg } }));
+                return;
+              }
+              if (!msg) {
+                ws.send(JSON.stringify({ ...event, data: { ...data, deleted: true } }));
+                return;
+              }
+            }
+          }
           ws.send(JSON.stringify(event));
         });
         ws.on('close', () => { void off(); });
